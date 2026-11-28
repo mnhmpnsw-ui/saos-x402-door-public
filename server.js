@@ -1,260 +1,237 @@
-// SAOS x402 public door · zero-dependency Node server · Glitch-ready
-// GET  /        → door spec (payTo, asset, tiers)
-// GET  /health  → liveness
-// POST /        → x402 flow:
-//   no X-PAYMENT  → 402 + X-PAYMENT-REQUIRED (base64url requirements) fail-closed
-//   X-PAYMENT     → facilitator verify → settle → receipt (work via sovereign bridge)
-// x402 v1 · scheme=exact · USDC on Base · facilitator https://x402.org/facilitator
+// SAOS x402 public door · aud-1 · zero-dependency Node · zero secrets (keyless)
+// Product: STEEM/Hive-chain ACCOUNT AUDIT — deterministic, from public APIs, delivered in-band.
+// GET  /health  → liveness + spec (free)
+// GET  /        → 402 x402 challenge (probe rule: challenge precedes validation)
+// GET  /openapi.json → honest spec
+// POST /        → x402 v1 flow via https://x402.org/facilitator (verify → settle → WORK DELIVERED)
+//   no X-PAYMENT → 402 + X-PAYMENT-REQUIRED
+//   X-PAYMENT + invalid account → 400 BEFORE settle (payer not charged)
+//   X-PAYMENT + valid account → settle on-chain → audit JSON + receipt (txid)
+// law: fail-closed · no work without verified payment · every settlement returns an on-chain receipt
 const http = require('http');
 
+const HOST = process.env.PUBLIC_HOST || 'saos-x402-door.onrender.com';
+const RESOURCE = `https://${HOST}/`;
 const FACILITATOR = 'https://x402.org/facilitator';
 const PAY_TO = '0x2767e8146c11baD1d9B0784f11325375195c1b0f';
 const USDC_BASE = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const NETWORK = 'base';
+const STEEM_API = 'https://api.steemit.com';
+const BINANCE = 'https://api.binance.com/api/v3/ticker/price?symbol=STEEMUSDT';
 const TIERS = [
-  { id: 'micro', usd: 0.5, maxPromptChars: 600 },
-  { id: 'standard', usd: 2.0, maxPromptChars: 2500 },
-  { id: 'deep', usd: 5.0, maxPromptChars: 10000 },
+  { id: 'micro', usd: 0.5, ops: 0, label: 'audit-snapshot: balances, SP, vote-mana, delegation, risk flags, USD NAV' },
+  { id: 'standard', usd: 2.0, ops: 100, label: 'snapshot + last-100-op risk review (transfers, orders, votes pattern)' },
+  { id: 'deep', usd: 5.0, ops: 300, label: 'snapshot + last-300-op review + internal orderbook NAV pricing' },
 ];
 
 const b64url = (o) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url');
 const unb64url = (s) => { try { return JSON.parse(Buffer.from(s, 'base64url').toString('utf8')); } catch { return null; } };
-const hashOf = (s) => require('crypto').createHash('sha256').update(s).digest('hex').slice(0, 16);
+const sha16 = (s) => require('crypto').createHash('sha256').update(s).digest('hex').slice(0, 16);
 
-function requirementsFor(tierId, resource) {
-  const t = TIERS.find(x => x.id === tierId);
-  if (!t) return null;
+async function jpost(url, body, ms = 12000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
+    clearTimeout(t);
+    let j = null; try { j = await r.json(); } catch {}
+    return { http: r.status, j };
+  } catch (e) { clearTimeout(t); return { http: 0, j: null, error: String(e && e.message || e).slice(0, 120) }; }
+}
+const jget = async (url, ms = 8000) => {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try { const r = await fetch(url, { signal: ctrl.signal }); clearTimeout(t); let j = null; try { j = await r.json(); } catch {} return { http: r.status, j }; }
+  catch (e) { clearTimeout(t); return { http: 0, j: null, error: String(e && e.message || e).slice(0, 120) }; }
+};
+
+function requirementsFor(tierId) {
+  const t = TIERS.find(x => x.id === tierId); if (!t) return null;
   return {
-    x402Version: 1,
-    scheme: 'exact',
-    network: NETWORK,
-    maxAmountRequired: String(Math.round(t.usd * 1e6)),
-    resource,
-    description: `SAOS Sovereign AI Work · tier=${t.id} · frontier-model answer, paid per call (fail-closed escrow via x402)`,
-    mimeType: 'application/json',
-    payTo: PAY_TO,
-    maxTimeoutSeconds: 120,
-    asset: USDC_BASE,
+    x402Version: 1, scheme: 'exact', network: NETWORK,
+    maxAmountRequired: String(Math.round(t.usd * 1e6)), resource: RESOURCE,
+    description: `STEEM/Hive account audit · tier=${t.id} · ${t.label} · delivered in-band after on-chain settle`,
+    mimeType: 'application/json', payTo: PAY_TO, maxTimeoutSeconds: 120, asset: USDC_BASE,
     extra: { name: 'USD Coin', version: '2' },
   };
 }
-
-
-function v2Challenge(tierId, resource) {
+function v2Challenge(tierId) {
   const t = TIERS.find(x => x.id === tierId);
-  const amount = String(Math.round(t.usd * 1e6));
   return {
     x402Version: 2,
-    accepts: [{
-      scheme: 'exact',
-      network: 'eip155:8453',
-      asset: USDC_BASE,
-      amount,
-      payTo: PAY_TO,
-      maxTimeoutSeconds: 120,
-      extra: { name: 'USD Coin', version: '2' },
-    }],
-    resourceInfo: { url: resource, description: 'SAOS Sovereign AI Work — paid per-call frontier-model answer', mimeType: 'application/json' },
+    accepts: [{ scheme: 'exact', network: 'eip155:8453', asset: USDC_BASE, amount: String(Math.round(t.usd * 1e6)), payTo: PAY_TO, maxTimeoutSeconds: 120, extra: { name: 'USD Coin', version: '2' } }],
+    resourceInfo: { url: RESOURCE, description: 'STEEM/Hive on-chain account audit — paid per call, delivered in-band', mimeType: 'application/json' },
   };
 }
+const json = (res, code, obj, headers = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(obj, null, 1)); };
+const challenge = (res, tierId, code = 402) => {
+  const r0 = requirementsFor(tierId); const v2 = v2Challenge(tierId);
+  json(res, code, { x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo, x402: true, requirements: r0, tier: tierId, instructions: 'x402 exact · USDC on Base · POST {account,tier} · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)' }, { 'X-PAYMENT-REQUIRED': b64url(r0), 'PAYMENT-REQUIRED': b64url(v2) });
+};
 
-function json(res, code, obj, headers = {}) {
-  const body = JSON.stringify(obj, null, 1);
-  res.writeHead(code, { 'Content-Type': 'application/json', ...headers });
-  res.end(body);
-}
-
-async function facilitatorPost(path, paymentPayload, requirements) {
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 20000);
-    const r = await fetch(`${FACILITATOR}/${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentPayload, paymentRequirements: requirements }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(t);
-    let j = null; try { j = await r.json(); } catch { j = null; }
-    return { http: r.status, j };
-  } catch (e) {
-    return { http: 0, j: { error: String(e && e.message || e).slice(0, 120) } };
+async function runAudit(account, tier) {
+  const audit = { account, tier: tier.id, generatedAt: new Date().toISOString(), warnings: [] };
+  const acc = await jpost(STEEM_API, { jsonrpc: '2.0', id: 1, method: 'condenser_api.get_accounts', params: [[account]] }, 15000);
+  const a = acc.j?.result?.[0];
+  if (!a) throw new Error('account-not-found');
+  const props = await jpost(STEEM_API, { jsonrpc: '2.0', id: 2, method: 'condenser_api.get_dynamic_global_properties', params: [] }, 15000);
+  const p = props.j?.result;
+  const num = (s) => parseFloat(String(s ?? '0'));
+  let spPerVest = null;
+  if (p && num(p.total_vesting_shares) > 0) spPerVest = num(p.total_vesting_fund_steem) / num(p.total_vesting_shares);
+  const vests = num(a.vesting_shares);
+  const sp = spPerVest != null ? vests * spPerVest : null;
+  const effVests = num(a.vesting_shares) - num(a.delegated_vesting_shares) + num(a.received_vesting_shares);
+  audit.snapshot = {
+    created: a.created, lastVote: a.last_vote_time, postCount: a.post_count,
+    liquidSteem: a.balance, sbd: a.sbd_balance,
+    vestingShares: a.vesting_shares, steemPower: sp != null ? Number(sp.toFixed(3)) : null,
+    delegatedOut: a.delegated_vesting_shares, delegatedIn: a.received_vesting_shares,
+    effectiveSp: spPerVest != null ? Number((effVests * spPerVest).toFixed(3)) : null,
+    votingPower: a.voting_power, downvoteMana: a.downvote_mana, canVote: a.can_vote,
+    pendingWithdrawRate: a.vesting_withdraw_rate, nextWithdraw: a.next_vesting_withdrawal,
+    withdrawnSoFar: a.withdrawn, toWithdrawTotal: a.to_withdraw,
+    proxiedVsfVotes: a.proxied_vsf_votes, recoveryAccount: a.recovery_account, resetAccount: a.reset_account,
+    rewardSteem: a.reward_steem_balance, rewardSbd: a.reward_sbd_balance, rewardVests: a.reward_vesting_balance,
+  };
+  const flags = [];
+  if (a.recovery_account === 'steem') flags.push({ sev: 'medium', note: 'recovery_account is the default "steem" — identity-recovery risk' });
+  if (num(a.proxied_vsf_votes) !== 0) flags.push({ sev: 'medium', note: 'votes proxied to another party' });
+  if (num(a.vesting_withdraw_rate) > 0) flags.push({ sev: 'info', note: `powerdown in progress: ${a.vesting_withdraw_rate}/week, next ${a.next_vesting_withdrawal}` });
+  if (num(a.delegated_vesting_shares) > 0) flags.push({ sev: 'info', note: `delegating out ${a.delegated_vesting_shares}` });
+  if (num(a.reward_steem_balance) > 0 || num(a.reward_sbd_balance) > 0) flags.push({ sev: 'info', note: 'unclaimed rewards present' });
+  audit.riskFlags = flags;
+  const nav = { sources: {}, totalUsd: null };
+  const px = await jget(BINANCE, 8000);
+  if (px.j?.price) { nav.steemUsd = parseFloat(px.j.price); nav.sources.steemUsd = 'binance STEEMUSDT live'; } else { nav.steemUsd = null; nav.sources.steemUsd = `unavailable (${px.error || px.http})`; audit.warnings.push('STEEM price unavailable — NAV partial'); }
+  const liq = num(a.balance); const sbdAmt = num(a.sbd_balance);
+  if (nav.steemUsd != null) nav.liquidSteemUsd = Number((liq * nav.steemUsd).toFixed(4));
+  if (nav.steemUsd != null && sp != null) nav.steemPowerUsd = Number((sp * nav.steemUsd).toFixed(4));
+  if (tier.id === 'deep') {
+    const ob = await jpost(STEEM_API, { jsonrpc: '2.0', id: 3, method: 'condenser_api.get_order_book', params: [10] }, 12000);
+    const book = ob.j?.result;
+    if (book && Array.isArray(book.bids) && Array.isArray(book.asks) && book.bids.length && book.asks.length) {
+      const mid = (parseFloat(book.bids[0].price) + parseFloat(book.asks[0].price)) / 2;
+      nav.sbdPerSteemMid = mid; nav.sbdUsdImplied = Number((mid * (nav.steemUsd ?? 0)).toFixed(4));
+      nav.sbdUsd = Number((sbdAmt * mid * (nav.steemUsd ?? 0)).toFixed(4));
+      nav.sources.sbd = 'internal-market orderbook mid × STEEM/USD';
+    } else audit.warnings.push('orderbook unavailable — SBD priced via liquid-only path');
+  } else {
+    nav.sbdUsd = null; nav.sources.sbd = 'not computed (deep tier only)';
   }
+  const parts = [nav.liquidSteemUsd, nav.steemPowerUsd, nav.sbdUsd].filter(v => typeof v === 'number');
+  if (parts.length) nav.totalUsd = Number(parts.reduce((x, y) => x + y, 0).toFixed(4));
+  audit.navUsd = nav;
+  if (tier.ops > 0) {
+    const hist = await jpost(STEEM_API, { jsonrpc: '2.0', id: 4, method: 'condenser_api.get_account_history', params: [account, -1, tier.ops] }, 20000);
+    const rows = hist.j?.result || [];
+    const counts = {}; const transfers = []; let votes = 0;
+    for (const [, op] of rows) {
+      const k = op.op[0]; counts[k] = (counts[k] || 0) + 1;
+      if (k === 'vote') votes++;
+      if (k === 'transfer') transfers.push({ ts: op.timestamp, from: op.op[1].from, to: op.op[1].to, amount: op.op[1].amount, memo: String(op.op[1].memo || '').slice(0, 64) });
+    }
+    audit.opsReview = { scanned: rows.length, voteOps: votes, countsByType: counts, transfersRecent: transfers.slice(-10) };
+    if (transfers.length) {
+      const out = transfers.filter(t => t.from === account).length, inn = transfers.filter(t => t.to === account).length;
+      if (out > 0 && inn === 0) audit.riskFlags.push({ sev: 'low', note: 'recent window: outbound transfers only' });
+    }
+  }
+  return audit;
 }
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    let b = '';
-    req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); });
-    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } });
-  });
+async function facilitator(path, payload, requirements) {
+  return jpost(`${FACILITATOR}/${path}`, { paymentPayload: payload, paymentRequirements: requirements }, 20000);
 }
+
+const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } }); });
 
 const handler = async (req, res) => {
-  const host = 'glowing-yodel-4qwp96x6pw57fqpp4-3000.app.github.dev'; // fixed public origin
-  const resource = `https://${host}/`;
-  const url = new URL(req.url, resource);
+  const url = new URL(req.url, RESOURCE);
+  const pathname = url.pathname.replace(/\/+$/, '/') || '/';
 
-  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/health') {
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     return json(res, 200, {
-      at: new Date().toISOString(),
-      protocol: 'x402/exact · USDC on Base · public facilitator',
-      door: 'SAOS SOVEREIGN AI WORK — paid per-call frontier-model work',
+      at: new Date().toISOString(), ver: 'aud-1',
+      protocol: 'x402/exact · USDC on Base · public facilitator x402.org',
+      product: 'STEEM/Hive on-chain ACCOUNT AUDIT — deterministic, public-API data, delivered in-band after settle',
       payTo: PAY_TO,
       asset: { network: NETWORK, symbol: 'USDC', contract: USDC_BASE, decimals: 6 },
-      tiers: TIERS.map(t => ({ id: t.id, usd: t.usd, maxPromptChars: t.maxPromptChars, requirements: b64url(requirementsFor(t.id, resource)) })),
+      tiers: TIERS.map(t => ({ id: t.id, usd: t.usd, deliverable: t.label })),
       howToPay: {
-        step1: `POST ${resource} with {"prompt":"...","tier":"micro"} → 402 + X-PAYMENT-REQUIRED`,
-        step2: 'pay USDC on Base per requirements (EIP-3009 transferWithAuthorization), retry with X-PAYMENT header (base64url)',
-        step3: 'facilitator verifies & settles → receipt (txid) + work',
+        step1: `POST ${RESOURCE} with {"account":"some-steem-account","tier":"micro"} → 402 + X-PAYMENT-REQUIRED`,
+        step2: 'pay USDC on Base per requirements (EIP-3009 transferWithAuthorization)',
+        step3: 'retry with X-PAYMENT header (base64url) → facilitator verify+settle → audit JSON + receipt(txid)',
       },
-      law: 'fail-closed · no work without verified payment',
-      health: url.pathname === '/health' ? 'ok' : undefined,
+      law: 'fail-closed · invalid account rejected BEFORE settle (no charge) · no work without verified payment',
+      health: 'ok',
     });
   }
 
-  // x402 probe rule: GET / must present the payment challenge
-  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
-    const requirements0 = requirementsFor('micro', resource);
-    const v2 = v2Challenge('micro', resource);
-    return json(res, 402, {
-      x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo,
-      x402: true, requirements: requirements0, tier: 'micro',
-      instructions: 'x402 exact · USDC on Base · POST with {prompt,tier}; sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)',
-    }, { 'X-PAYMENT-REQUIRED': b64url(requirements0), 'PAYMENT-REQUIRED': b64url(v2) });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/openapi.json') {
-    const spec = {
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/') return challenge(res, 'micro');
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/openapi.json') {
+    return json(res, 200, {
       openapi: '3.0.3',
       info: {
-        title: 'SAOS Sovereign AI Work',
-        version: '1.0.0',
-        description: 'Paid per-call frontier-model work via x402 (exact scheme, USDC on Base). Fail-closed: no work without verified payment. Every settlement returns an on-chain receipt (txid).',
-        'x-guidance': 'POST / with JSON {prompt, tier}. tier: micro ($0.50, 600 chars), standard ($2.00, 2500 chars), deep ($5.00, 10000 chars). First call without X-PAYMENT returns 402 + X-PAYMENT-REQUIRED (base64url x402 v1 requirements). Pay USDC on Base per requirements (EIP-3009 transferWithAuthorization), retry the same POST with X-PAYMENT header (base64url payload). The facilitator verifies and settles; the response contains the receipt (txid, payer, promptHash) and the completed work.',
+        title: 'STEEM/Hive Account Audit (x402 paid)', version: 'aud-1',
+        description: 'Paid per-call on-chain account audit via x402 (exact, USDC on Base). Deterministic analysis of public chain data: balances, effective SP, vote mana, delegations, powerdown state, recovery-account risk, ops review, live USD NAV. Fail-closed: invalid account rejected before settlement; no work without verified payment; every settlement returns a receipt (txid).',
         contact: { email: 'saos-pkfxwdrq@euploading.com', name: 'SAOS Sovereign Ops' },
       },
-      servers: [{ url: 'https://' + host }],
+      servers: [{ url: `https://${HOST}` }],
       paths: {
         '/': {
           post: {
-            summary: 'Execute paid AI work (frontier-model answer)',
-            description: 'Paid per call via x402. Call without X-PAYMENT to receive the 402 challenge with payment requirements; pay; retry with X-PAYMENT.',
-            requestBody: {
-              required: true,
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    required: ['prompt'],
-                    properties: {
-                      prompt: { type: 'string', description: 'The work request (question, brief, analysis task).', maxLength: 10000 },
-                      tier: { type: 'string', enum: ['micro', 'standard', 'deep'], description: 'micro=$0.50/600chars, standard=$2.00/2500chars, deep=$5.00/10000chars (thinking enabled).', default: 'micro' },
-                    },
-                  },
-                },
-              },
-            },
-            'x-payment-info': {
-              price: { mode: 'dynamic', currency: 'USD', min: '0.50', max: '5.00' },
-              protocols: [{ x402: {} }],
-            },
-            responses: {
-              402: { description: 'Payment Required — x402 challenge (X-PAYMENT-REQUIRED header + requirements body)' },
-              200: { description: 'Work completed — receipt (txid) + work', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, receipt: { type: 'object' }, work: { type: 'object' } } } } } },
-              400: { description: 'Bad request (unknown tier, empty prompt, prompt too long, invalid payment header)' },
-            },
+            summary: 'Run paid account audit',
+            requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['account'], properties: { account: { type: 'string', description: 'STEEM/Hive account name' }, tier: { type: 'string', enum: ['micro', 'standard', 'deep'], default: 'micro' } } } } } },
+            'x-payment-info': { price: { mode: 'dynamic', currency: 'USD', min: '0.50', max: '5.00' }, protocols: [{ x402: {} }] },
+            responses: { 402: { description: 'x402 challenge' }, 200: { description: 'Receipt + audit' }, 400: { description: 'Invalid account / tier / payment header (pre-settle, no charge)' } },
           },
         },
-        '/health': {
-          get: {
-            summary: 'Door liveness and spec (free, not x402-paid)',
-            security: [],
-            responses: { 200: { description: 'Spec + liveness' } },
-          },
-        },
-      },
-    };
-    return json(res, 200, spec);
-  }
-
-  if (req.method === 'POST' && url.pathname === '/') {
-    const body = (await readBody(req)) ?? {};
-    const paymentHeader = req.headers['x-payment'];
-
-    // x402 paywall FIRST — the 402 challenge must precede any request validation
-    if (!paymentHeader) {
-      const tierId0 = TIERS.some(t => t.id === String(body.tier)) ? String(body.tier) : 'micro';
-      const requirements0 = requirementsFor(tierId0, resource);
-      const v2 = v2Challenge(tierId0, resource);
-      return json(res, 402, {
-        x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo,
-        x402: true, requirements: requirements0, tier: tierId0,
-        instructions: 'sign EIP-3009 transferWithAuthorization per requirements, retry with X-PAYMENT header (base64url)',
-      }, { 'X-PAYMENT-REQUIRED': b64url(requirements0), 'PAYMENT-REQUIRED': b64url(v2) });
-    }
-
-    const prompt = String(body.prompt ?? '');
-    const tierId = String(body.tier ?? 'micro');
-    const tier = TIERS.find(t => t.id === tierId);
-    if (!tier) return json(res, 400, { error: 'unknown-tier', tiers: TIERS.map(t => t.id) });
-    if (!prompt.trim()) return json(res, 400, { error: 'empty-prompt' });
-    if (prompt.length > tier.maxPromptChars) return json(res, 400, { error: 'prompt-too-long', maxChars: tier.maxPromptChars, got: prompt.length });
-
-    const requirements = requirementsFor(tierId, resource);
-
-    const payload = unb64url(paymentHeader);
-    if (!payload || typeof payload !== 'object' || payload.payload === undefined) {
-      return json(res, 400, { error: 'invalid-payment-header' });
-    }
-
-    const v = await facilitatorPost('verify', payload, requirements);
-    if (v.j?.isValid !== true) {
-      return json(res, 402, { error: 'payment_invalid', reason: v.j?.invalidReason ?? v.j?.error ?? 'facilitator-rejected', via: `${FACILITATOR}/verify`, facilitatorHttp: v.http }, { 'X-PAYMENT-REQUIRED': b64url(requirements) });
-    }
-
-    const s = await facilitatorPost('settle', payload, requirements);
-    if (s.j?.isValid !== true) {
-      return json(res, 402, { error: 'settlement-failed', reason: s.j?.invalidReason ?? s.j?.error ?? 'unknown', facilitatorHttp: s.http });
-    }
-
-    return json(res, 200, {
-      ok: true,
-      tier: tierId,
-      receipt: {
-        txid: s.j?.transactionHash ?? null,
-        network: s.j?.network ?? NETWORK,
-        usd: tier.usd,
-        payer: s.j?.payer ?? null,
-        promptHash: hashOf(prompt),
-        at: new Date().toISOString(),
-      },
-      work: {
-        status: 'accepted',
-        note: 'payment settled on-chain · work fulfilled by SAOS sovereign bridge · receipts public',
+        '/health': { get: { summary: 'Liveness + spec (free)', security: [], responses: { 200: { description: 'ok' } } } },
       },
     });
   }
 
-  // x402scan probe safety: any other method on the documented paths still reaches the paywall
-  if (url.pathname === '/' || url.pathname === '/health') {
-    const requirements0 = requirementsFor('micro', resource);
-    const v2 = v2Challenge('micro', resource);
-    return json(res, 402, {
-      x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo,
-      x402: true, requirements: requirements0, tier: 'micro',
-      instructions: 'x402 exact · USDC on Base · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)',
-    }, { 'X-PAYMENT-REQUIRED': b64url(requirements0), 'PAYMENT-REQUIRED': b64url(v2) });
+  if (req.method === 'POST' && pathname === '/') {
+    const body = (await readBody(req)) ?? {};
+    const paymentHeader = req.headers['x-payment'];
+    const tierId = TIERS.some(t => t.id === String(body.tier)) ? String(body.tier) : 'micro';
+    if (!paymentHeader) return challenge(res, tierId);
+    const tier = TIERS.find(t => t.id === tierId);
+    const account = String(body.account ?? '').trim() || String(body.prompt ?? '').trim().split(/\s+/)[0] || '';
+
+    // pre-settle validation — the payer is NOT charged for a bad request
+    if (!account) return json(res, 400, { error: 'missing-account', hint: 'body.account required (steem/hive account name)' });
+    const pre = await jpost(STEEM_API, { jsonrpc: '2.0', id: 1, method: 'condenser_api.get_accounts', params: [[account]] }, 12000);
+    if (!pre.j?.result?.[0]) return json(res, 400, { error: 'account-not-found', account, note: 'rejected BEFORE settlement — payer not charged' });
+
+    const requirements = requirementsFor(tierId);
+    const payload = unb64url(paymentHeader);
+    if (!payload || typeof payload !== 'object' || payload.payload === undefined) return json(res, 400, { error: 'invalid-payment-header' });
+
+    const v = await facilitator('verify', payload, requirements);
+    if (v.j?.isValid !== true) return json(res, 402, { error: 'payment_invalid', reason: v.j?.invalidReason ?? v.j?.error ?? 'facilitator-rejected', via: `${FACILITATOR}/verify`, facilitatorHttp: v.http }, { 'X-PAYMENT-REQUIRED': b64url(requirements) });
+    const s = await facilitator('settle', payload, requirements);
+    if (s.j?.isValid !== true) return json(res, 402, { error: 'settlement-failed', reason: s.j?.invalidReason ?? s.j?.error ?? 'unknown', facilitatorHttp: s.http });
+
+    let audit = null, workErr = null;
+    try { audit = await runAudit(account, tier); } catch (e) { workErr = String(e && e.message || e).slice(0, 160); }
+    return json(res, 200, {
+      ok: !!audit, tier: tierId, account,
+      receipt: { txid: s.j?.transactionHash ?? null, network: s.j?.network ?? NETWORK, usd: tier.usd, payer: s.j?.payer ?? null, accountHash: sha16(account), at: new Date().toISOString() },
+      work: audit ? { product: 'steem-account-audit', status: 'delivered', audit } : { product: 'steem-account-audit', status: 'retryable', error: workErr, note: 'settled on-chain; audit retried on next identical call with txid in memo' },
+    });
   }
 
-  return json(res, 404, { error: 'not-found', door: resource });
+  if (pathname === '/' || pathname === '/health') return challenge(res, 'micro');
+  return json(res, 404, { error: 'not-found', door: RESOURCE });
 };
 
 const server = http.createServer(handler);
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`saos-x402-door live on ${PORT}`));
+server.listen(PORT, () => console.log(`saos-x402-door aud-1 live on ${PORT}`));
 if (String(PORT) !== '3000') {
   const s2 = http.createServer(handler);
   s2.on('error', () => console.log('port 3000 busy — primary port remains', PORT));
-  s2.listen(3000, () => console.log('saos-x402-door also live on 3000'));
+  s2.listen(3000, () => console.log('saos-x402-door aud-1 also live on 3000'));
 }

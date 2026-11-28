@@ -1,27 +1,14 @@
-# SAOS x402 Door · Sovereign AI Paid
+# saos-x402-door (public mirror, keyless)
 
-x402 (HTTP 402) paid-API endpoint. `exact` scheme, USDC on Base, verified and
-settled by the public facilitator at `https://x402.org/facilitator`.
+x402 paid API door — **STEEM/Hive on-chain account audit** (aud-1).
 
-## Try it
+- `GET /health` — free liveness + spec
+- `GET /` — 402 x402 challenge (probe rule)
+- `POST /` `{ "account": "<steem-or-hive-account>", "tier": "micro|standard|deep" }`
+  - no `X-PAYMENT` → 402 + `X-PAYMENT-REQUIRED` (x402 v1) + `PAYMENT-REQUIRED` (v2)
+  - invalid account → **400 BEFORE settle — payer never charged**
+  - valid payment → facilitator verify + settle on-chain (USDC on Base, `payTo=0x2767e8146c11baD1d9B0784f11325375195c1b0f`) → **audit delivered in-band** + receipt (txid)
 
-```bash
-curl -i -X POST https://<host>/ -H "Content-Type: application/json" \
-  -d '{"prompt":"Write a one-paragraph sovereign-economy brief","tier":"micro"}'
-```
+Tiers: micro $0.50 (snapshot + risk flags + USD NAV) · standard $2.00 (+100-op review) · deep $5.00 (+300-op review + orderbook NAV).
 
-→ `402 Payment Required` + `X-PAYMENT-REQUIRED` header (base64url requirements).
-Pay per requirements (EIP-3009 `transferWithAuthorization`), retry with `X-PAYMENT`.
-
-## Tiers
-
-| tier     | USD  | max prompt |
-|----------|------|------------|
-| micro    | 0.50 | 600 chars  |
-| standard | 2.00 | 2500 chars |
-| deep     | 5.00 | 10000 chars|
-
-## Law
-
-fail-closed · no work without verified payment · every settlement returns an
-on-chain receipt (txid) · payer identity returned by the facilitator.
+Deterministic keyless product: public-API data only (api.steemit.com, binance ticker, internal orderbook). Zero secrets in this repo. Deployed on Render free tier: https://saos-x402-door.onrender.com
