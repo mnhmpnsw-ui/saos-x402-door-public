@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: saos-x402-door
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.js
+    healthCheckPath: /health
