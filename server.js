@@ -273,6 +273,33 @@ const handler = async (req, res) => {
     });
   }
 
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/.well-known/402index-verify.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('8efa70ec67ee55adc7e8c5823ad3bbc2790f8f1458d13abf6d875d8823cbfcee');
+    return;
+  }
+
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/.well-known/l402-services') {
+    return json(res, 200, {
+      services: TIERS.map(t => ({
+        name: `STEEM/Hive On-Chain Account Audit (tier=${t.id})`,
+        description: t.label + ' — deterministic audit from public chain data, delivered in-band after x402 USDC settlement on Base. Invalid account rejected BEFORE settlement (payer never charged).',
+        endpoint: RESOURCE,
+        protocol: 'x402',
+        http_method: 'POST',
+        price_usd: t.usd,
+        payment_asset: 'USDC',
+        payment_network: 'Base',
+        request_schema: {
+          type: 'object',
+          properties: { account: { type: 'string', description: 'STEEM/Hive account name' }, tier: { type: 'string', enum: ['micro', 'standard', 'deep'] } },
+          required: ['account'],
+        },
+        example_body: { account: 'ned', tier: t.id },
+      })),
+    });
+  }
+
   if (pathname === '/' || pathname === '/health') return challenge(res, 'micro');
   return json(res, 404, { error: 'not-found', door: RESOURCE });
 };
