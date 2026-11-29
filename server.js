@@ -45,6 +45,54 @@ const jget = async (url, ms = 8000) => {
   catch (e) { clearTimeout(t); return { http: 0, j: null, error: String(e && e.message || e).slice(0, 120) }; }
 };
 
+function sampleBody(t) {
+  return { account: 'ned', tier: t.id };
+}
+
+// v1 bazaar discovery (docs.x402.org/extensions/bazaar): discovery info rides in
+// PaymentRequirements.outputSchema for v1 clients.
+function v1OutputSchema(t) {
+  return {
+    input: { type: 'http', method: 'POST', bodyType: 'json', body: sampleBody(t), discoverable: true },
+    output: { type: 'json', example: { ok: true, tier: t.id, receipt: { txid: '0x…settlement-tx', usd: t.usd }, work: { product: 'steem-account-audit', status: 'delivered' } } },
+  };
+}
+
+// v2 bazaar discovery extension (shape per @x402/extensions/bazaar createBodyDiscoveryExtension)
+function bazaarExtension(tierId) {
+  const t = TIERS.find(x => x.id === tierId);
+  return {
+    info: {
+      input: { type: 'http', method: 'POST', bodyType: 'json', body: sampleBody(t) },
+      output: { type: 'json', example: { ok: true, tier: t.id, receipt: { txid: '0x…settlement-tx', network: NETWORK, usd: t.usd, payer: '0x…payer' }, work: { product: 'steem-account-audit', status: 'delivered' } } },
+    },
+    schema: {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        input: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', const: 'http' },
+            method: { type: 'string', const: 'POST' },
+            bodyType: { type: 'string', const: 'json' },
+            body: {
+              type: 'object',
+              properties: {
+                account: { type: 'string', description: 'STEEM/Hive account name to audit' },
+                tier: { type: 'string', enum: ['micro', 'standard', 'deep'], description: 'micro=$0.50 snapshot, standard=$2.00 +100-ops review, deep=$5.00 +300-ops + orderbook NAV' },
+              },
+              required: ['account'],
+            },
+          },
+          required: ['type', 'method', 'bodyType', 'body'],
+        },
+        output: { type: 'object' },
+      },
+    },
+  };
+}
+
 function requirementsFor(tierId) {
   const t = TIERS.find(x => x.id === tierId); if (!t) return null;
   return {
@@ -53,6 +101,7 @@ function requirementsFor(tierId) {
     description: `STEEM/Hive account audit · tier=${t.id} · ${t.label} · delivered in-band after on-chain settle`,
     mimeType: 'application/json', payTo: PAY_TO, maxTimeoutSeconds: 120, asset: USDC_BASE,
     extra: { name: 'USD Coin', version: '2' },
+    outputSchema: v1OutputSchema(t),
   };
 }
 function v2Challenge(tierId) {
@@ -66,7 +115,8 @@ function v2Challenge(tierId) {
 const json = (res, code, obj, headers = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(obj, null, 1)); };
 const challenge = (res, tierId, code = 402) => {
   const r0 = requirementsFor(tierId); const v2 = v2Challenge(tierId);
-  json(res, code, { x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo, x402: true, requirements: r0, tier: tierId, instructions: 'x402 exact · USDC on Base · POST {account,tier} · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)' }, { 'X-PAYMENT-REQUIRED': b64url(r0), 'PAYMENT-REQUIRED': b64url(v2) });
+  v2.extensions = { bazaar: bazaarExtension(tierId) };
+  json(res, code, { x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo, extensions: v2.extensions, x402: true, requirements: r0, tier: tierId, instructions: 'x402 exact · USDC on Base · POST {account,tier} · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)' }, { 'X-PAYMENT-REQUIRED': b64url(r0), 'PAYMENT-REQUIRED': b64url(v2) });
 };
 
 async function runAudit(account, tier) {
