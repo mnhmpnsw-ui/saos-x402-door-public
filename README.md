@@ -1,14 +1,37 @@
-# saos-x402-door (public mirror, keyless)
+# SAOS x402 Door · aud-2
 
-x402 paid API door — **STEEM/Hive on-chain account audit** (aud-1).
+x402 (HTTP 402) paid-API endpoint. `exact` scheme, USDC on Base, verified and
+settled by the public facilitator at `https://x402.org/facilitator`.
 
-- `GET /health` — free liveness + spec
-- `GET /` — 402 x402 challenge (probe rule)
-- `POST /` `{ "account": "<steem-or-hive-account>", "tier": "micro|standard|deep" }`
-  - no `X-PAYMENT` → 402 + `X-PAYMENT-REQUIRED` (x402 v1) + `PAYMENT-REQUIRED` (v2)
-  - invalid account → **400 BEFORE settle — payer never charged**
-  - valid payment → facilitator verify + settle on-chain (USDC on Base, `payTo=0x2767e8146c11baD1d9B0784f11325375195c1b0f`) → **audit delivered in-band** + receipt (txid)
+Product: **STEEM/Hive on-chain account audit** (dual-chain, deterministic, public
+data, delivered in-band after settlement).
 
-Tiers: micro $0.50 (snapshot + risk flags + USD NAV) · standard $2.00 (+100-op review) · deep $5.00 (+300-op review + orderbook NAV).
+## Try it
 
-Deterministic keyless product: public-API data only (api.steemit.com, binance ticker, internal orderbook). Zero secrets in this repo. Deployed on Render free tier: https://saos-x402-door.onrender.com
+```bash
+curl -i -X POST https://saos-x402-door.onrender.com/ -H "Content-Type: application/json" \
+  -d '{"account":"ned","tier":"micro"}'
+```
+
+→ `402 Payment Required` + `X-PAYMENT-REQUIRED` (v1) + `PAYMENT-REQUIRED` (v2)
+headers. Pay per requirements (EIP-3009 `transferWithAuthorization`), retry with
+`X-PAYMENT` (base64url).
+
+## Tiers
+
+| tier     | USD  | deliverable |
+|----------|------|-------------|
+| micro    | 0.50 | snapshot: balances, SP, vote-mana, delegation, risk flags, USD NAV |
+| standard | 2.00 | + last-100-op risk review (transfers, orders, votes pattern) |
+| deep     | 5.00 | + last-300-op review + internal orderbook NAV pricing |
+
+## Law (aud-2)
+
+- fail-closed · no work without verified payment · every settlement returns an
+  on-chain receipt (txid)
+- invalid account rejected **before** settlement (payer never charged; both
+  steem + hive checked)
+- **no paid call is ever stranded**: if the audit transport fails after a verified
+  settlement, the buyer re-claims via `POST /redeem {"txid","account"}` — the
+  settlement is re-verified on-chain (public Base RPC, keyless) and the work is
+  delivered.
