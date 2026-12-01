@@ -397,7 +397,7 @@ const handler = async (req, res) => {
     return json(res, 200, {
       x402: '1.0',
       name: 'steem-hive-account-audit',
-      description: 'Deterministic dual-chain STEEM/Hive on-chain account audit: balances, effective SP, vote mana, delegations, powerdown, recovery-account risk, USD NAV. Delivered in-band after USDC-Base x402 settle. Invalid account rejected BEFORE settlement (payer never charged); settled payments redeemable via /redeem.',
+      description: 'Deterministic dual-chain STEEM/Hive account audit: balances, SP, vote mana, delegations, powerdown, risk flags, USD NAV. Delivered in-band after USDC-Base x402 settle. Invalid account rejected BEFORE settlement; redeemable via /redeem.',
       capabilities: ['on-chain-audit', 'steem', 'hive', 'account-forensics', 'nav', 'ops-review'],
       pricing: { currency: 'USDC', base: '0.50', unit: 'request', tiers: { micro: '0.50', standard: '2.00', deep: '5.00' } },
       payment: { address: PAY_TO, chain: NETWORK, asset: USDC_BASE, assetName: 'USDC', facilitator: FACILITATOR, scheme: 'exact', dialects: ['v1', 'v2'] },
