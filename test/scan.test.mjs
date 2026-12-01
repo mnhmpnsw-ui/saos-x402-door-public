@@ -136,7 +136,11 @@ test('GET /scan is a 402 challenge with mainnet USDC requirements', async () => 
 
 test('bad or unknown packages are rejected before any payment', async () => {
   const w = world();
-  assert.equal((await call(route(w), 'POST', '/scan', { ecosystem: 'npm', name: 'Bad Name!' })).code, 400);
+  // probe rule: an unauthenticated POST gets the 402 quote first, never a 400 (crawlers see a valid quote)
+  assert.equal((await call(route(w), 'POST', '/scan', { ecosystem: 'npm', name: 'Bad Name!' })).code, 402);
+  assert.equal((await call(route(w), 'POST', '/scan', {})).code, 402);
+  // with a payment attached, garbage input is still rejected BEFORE settlement (payer not charged)
+  assert.equal((await call(route(w), 'POST', '/scan', { ecosystem: 'npm', name: 'Bad Name!' }, { 'x-payment': payHeader })).code, 400);
   const nf = await call(route(w), 'POST', '/scan', { ecosystem: 'npm', name: 'does-not-exist' }, { 'x-payment': payHeader });
   assert.equal(nf.code, 404); assert.equal(nf.body.charged, false);
   assert.ok(!w.calls.some((u) => String(u).endsWith('/settle')), 'never settled');
