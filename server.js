@@ -391,6 +391,79 @@ const handler = async (req, res) => {
     });
   }
 
+  // /.well-known/x402-service.json — true402.dev convention (fetched verbatim on register/update).
+  // Primary service = account audit; `services` extension lists every product this origin serves.
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/.well-known/x402-service.json') {
+    return json(res, 200, {
+      x402: '1.0',
+      name: 'steem-hive-account-audit',
+      description: 'Deterministic dual-chain STEEM/Hive on-chain account audit: balances, effective SP, vote mana, delegations, powerdown, recovery-account risk, USD NAV. Delivered in-band after USDC-Base x402 settle. Invalid account rejected BEFORE settlement (payer never charged); settled payments redeemable via /redeem.',
+      capabilities: ['on-chain-audit', 'steem', 'hive', 'account-forensics', 'nav', 'ops-review'],
+      pricing: { currency: 'USDC', base: '0.50', unit: 'request', tiers: { micro: '0.50', standard: '2.00', deep: '5.00' } },
+      payment: { address: PAY_TO, chain: NETWORK, asset: USDC_BASE, assetName: 'USDC', facilitator: FACILITATOR, scheme: 'exact', dialects: ['v1', 'v2'] },
+      endpoint: RESOURCE,
+      http_method: 'POST',
+      request_schema: {
+        type: 'object',
+        properties: { account: { type: 'string', description: 'STEEM or Hive account name (leading @ tolerated, case-insensitive)' }, tier: { type: 'string', enum: ['micro', 'standard', 'deep'] } },
+        required: ['account'],
+      },
+      example_body: { account: 'ned', tier: 'micro' },
+      docs: `${RESOURCE}openapi.json`,
+      redeem: `${RESOURCE}redeem`,
+      services: [
+        {
+          name: 'steem-hive-account-audit',
+          endpoint: RESOURCE,
+          http_method: 'POST',
+          price_usd: { micro: 0.5, standard: 2, deep: 5 },
+          request_schema: { type: 'object', properties: { account: { type: 'string' }, tier: { type: 'string', enum: ['micro', 'standard', 'deep'] } }, required: ['account'] },
+        },
+        {
+          name: 'package-safety-scan',
+          endpoint: `${RESOURCE}scan`,
+          http_method: 'POST',
+          price_usd: { lite: 0.01, deep: 0.05 },
+          request_schema: { type: 'object', properties: { ecosystem: { type: 'string', enum: ['npm', 'pypi'] }, name: { type: 'string' }, version: { type: 'string' }, tier: { type: 'string', enum: ['lite', 'deep'] } }, required: ['ecosystem', 'name'] },
+        },
+      ],
+    });
+  }
+
+  // /.well-known/x402.json — fleet catalog convention (E6): complete machine-readable discovery of this door.
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/.well-known/x402.json') {
+    return json(res, 200, {
+      x402Version: 2,
+      door: { host: HOST, version: 'aud-2', law: 'fail-closed · no work without verified payment · every settlement returns an on-chain receipt' },
+      network: 'eip155:8453',
+      asset: USDC_BASE,
+      assetName: 'USDC',
+      decimals: 6,
+      payTo: PAY_TO,
+      settlement: { facilitator: FACILITATOR, scheme: 'exact', dialects: ['v1', 'v2'], maxTimeoutSeconds: 120 },
+      resources: [
+        {
+          name: 'steem-hive-account-audit',
+          url: RESOURCE,
+          method: 'POST',
+          price_usd: { micro: 0.5, standard: 2, deep: 5 },
+          description: 'Dual-chain (STEEM + Hive) deterministic account audit delivered in-band after settle; /redeem re-verifies settlement on-chain if delivery transport failed.',
+          request_schema: { type: 'object', properties: { account: { type: 'string' }, tier: { type: 'string', enum: ['micro', 'standard', 'deep'] } }, required: ['account'] },
+        },
+        {
+          name: 'package-safety-scan',
+          url: `${RESOURCE}scan`,
+          method: 'POST',
+          price_usd: { lite: 0.01, deep: 0.05 },
+          description: 'npm/pypi supply-chain safety scan: registry check (install scripts, typosquats, release age, dependency URLs); deep tier scans the published archive for malware, drainers, exfiltration, obfuscation. Bad packages rejected before payment.',
+          request_schema: { type: 'object', properties: { ecosystem: { type: 'string', enum: ['npm', 'pypi'] }, name: { type: 'string' }, version: { type: 'string' }, tier: { type: 'string', enum: ['lite', 'deep'] } }, required: ['ecosystem', 'name'] },
+        },
+      ],
+      discovery: { openapi: '/openapi.json', l402Services: '/.well-known/l402-services', x402Service: '/.well-known/x402-service.json' },
+      listingChecks: { the402: 'https://the402.dev/api/listings?q=saos-x402-door', true402: 'https://true402.dev/api/v1/services/54a58743-6384-4909-a690-f3d68678b973' },
+    });
+  }
+
   if (pathname === '/' || pathname === '/health') return challenge(res, 'micro');
   return json(res, 404, { error: 'not-found', door: RESOURCE });
 };
