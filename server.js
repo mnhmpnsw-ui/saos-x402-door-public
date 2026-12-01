@@ -262,7 +262,7 @@ const handler = async (req, res) => {
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     return json(res, 200, {
       at: new Date().toISOString(), ver: 'aud-2',
-      protocol: 'x402/exact · USDC on Base · public facilitator x402.org',
+      protocol: 'x402/exact · USDC on Base · public facilitator PayAI (facilitator.payai.network)',
       product: 'STEEM/Hive on-chain ACCOUNT AUDIT — deterministic, public-API data, delivered in-band after settle (dual-chain: steem + hive)',
       payTo: PAY_TO,
       asset: { network: NETWORK, symbol: 'USDC', contract: USDC_BASE, decimals: 6 },

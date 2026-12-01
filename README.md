@@ -1,7 +1,8 @@
 # SAOS x402 Door · aud-2
 
 x402 (HTTP 402) paid-API endpoint. `exact` scheme, USDC on Base, verified and
-settled by the public facilitator at `https://x402.org/facilitator`.
+settled by the public facilitator at `https://facilitator.payai.network` (Base mainnet-capable,
+live-verified 2026-12-01: E4 garbage-signature probe answered `via: .../verify` with signature-level rejection).
 
 Product: **STEEM/Hive on-chain account audit** (dual-chain, deterministic, public
 data, delivered in-band after settlement).
