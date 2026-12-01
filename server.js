@@ -15,8 +15,13 @@ const http = require('http');
 
 const HOST = process.env.PUBLIC_HOST || 'saos-x402-door.onrender.com';
 const RESOURCE = `https://${HOST}/`;
-const FACILITATOR = 'https://x402.org/facilitator';
-const PAY_TO = '0x2767e8146c11baD1d9B0784f11325375195c1b0f';
+// x402.org/facilitator is TESTNET-ONLY (Base Sepolia, Solana Devnet): it can never settle a Base-mainnet
+// payment, so this door could not have been paid. This product sends x402 v1, so default to PayAI (v1 + v2 on
+// Base mainnet, checked live 2026-11-30; Radius is v2-only). Override with X402_FACILITATOR.
+const FACILITATOR = (process.env.X402_FACILITATOR || 'https://facilitator.payai.network').replace(/\/+$/, '');
+// ANCHOR — spendable (seed in vault, Base). THE payTo for all products (mission target wallet).
+// TREAS 0x2767e814…1b0f is headcorner EVM, WATCH-ONLY (no seed here; 0.1 USDC stuck there) — NEVER a payTo.
+const PAY_TO = '0x01Bd2879Cd9990Cb4B25cD6DE47f378Dc5D18B37';
 const USDC_BASE = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const NETWORK = 'base';
 const BASE_RPC = process.env.BASE_RPC || 'https://mainnet.base.org';
@@ -243,9 +248,16 @@ async function facilitator(path, payload, requirements) {
 
 const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } }); });
 
+let scanRoute = null; // package-safety product (scan/route.mjs), loaded on first use
 const handler = async (req, res) => {
   const url = new URL(req.url, RESOURCE);
   const pathname = url.pathname.replace(/\/+$/, '/') || '/';
+
+  if (pathname === '/scan' || pathname.startsWith('/scan/')) {
+    scanRoute ??= (await import('./scan/route.mjs')).makeScanRoute({ payTo: PAY_TO, host: HOST, rpc: BASE_RPC });
+    const body = req.method === 'POST' ? ((await readBody(req)) ?? {}) : {};
+    return scanRoute(req, res, url, body);
+  }
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     return json(res, 200, {
@@ -317,9 +329,10 @@ const handler = async (req, res) => {
     const v = await facilitator('verify', payload, requirements);
     if (v.j?.isValid !== true) return json(res, 402, { error: 'payment_invalid', reason: v.j?.invalidReason ?? v.j?.error ?? 'facilitator-rejected', via: `${FACILITATOR}/verify`, facilitatorHttp: v.http }, { 'X-PAYMENT-REQUIRED': b64url(requirements) });
     const s = await facilitator('settle', payload, requirements);
-    if (s.j?.isValid !== true) return json(res, 402, { error: 'settlement-failed', reason: s.j?.invalidReason ?? s.j?.error ?? 'unknown', facilitatorHttp: s.http });
+    // x402 settle responses carry `success` + `transaction` (older servers: isValid + transactionHash)
+    if (s.j?.success !== true && s.j?.isValid !== true) return json(res, 402, { error: 'settlement-failed', reason: s.j?.invalidReason ?? s.j?.error ?? 'unknown', facilitatorHttp: s.http });
 
-    const txid = s.j?.transactionHash ?? null;
+    const txid = s.j?.transaction ?? s.j?.transactionHash ?? null;
     let audit = null, workErr = null;
     try { audit = await runAuditRetry(account, tier); } catch (e) { workErr = String(e && e.message || e).slice(0, 160); }
     return json(res, 200, {

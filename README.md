@@ -35,3 +35,6 @@ headers. Pay per requirements (EIP-3009 `transferWithAuthorization`), retry with
   settlement, the buyer re-claims via `POST /redeem {"txid","account"}` — the
   settlement is re-verified on-chain (public Base RPC, keyless) and the work is
   delivered.
+
+## Package safety (/scan)
+Second product: "is this npm / PyPI package safe to install?" for agents, $0.01 lite / $0.05 deep. See [scan/README.md](scan/README.md).
