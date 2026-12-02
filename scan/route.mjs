@@ -4,6 +4,9 @@
 //   POST /scan/redeem   -> {txid, ecosystem, name, version?, tier} : re-verify a settled payment on chain, deliver
 // Law: a request that cannot be served is rejected BEFORE settlement (payer not charged);
 // work is delivered only after the USDC transfer is read back from Base by this server itself.
+// Probe rule (same law as the main product): an unauthenticated POST gets the 402 challenge
+// BEFORE body validation — crawlers/price indexes must see a valid quote, never a 400. Body
+// validation still runs BEFORE settlement, so a payer is never charged for garbage input.
 import crypto from 'node:crypto';
 import { surveyFacilitators, verifyAndSettle, readBack, USDC_BASE, DEFAULT_FACILITATORS } from '../pay/x402.mjs';
 import { scanPackage, resolve, NAME } from './scan.mjs';
@@ -72,13 +75,16 @@ export function makeScanRoute({ fetchFn = globalThis.fetch, payTo, host, rpc = '
       return send(res, 200, { product: 'package-safety', tiers: TIERS, payTo, network: 'base', facilitator: f.url, versions: f.versions, tried: f.tried, accepting: !!f.url });
     }
     if (req.method === 'POST' && path === '/scan') {
+      // Probe rule: challenge precedes body validation — an unauthenticated POST (crawler,
+      // price index, Lumière intake) must receive the 402 quote, never a 400. With a payment
+      // attached, body validation still runs BEFORE settlement (fail-closed, payer never charged).
+      const header = req.headers['x-payment'] || req.headers['payment-signature'];
+      if (!header) return challenge(res, TIERS[body?.tier] ? body.tier : 'lite');
       const b = parse(body);
       if (b.error) return send(res, 400, { error: b.error, charged: false });
       const meta = await resolve(fetchFn, b.ecosystem, b.name, b.version).catch((e) => ({ error: e.message }));
       if (!meta) return send(res, 404, { error: 'package or version not found', charged: false });
       if (meta.error) return send(res, 502, { error: `registry unavailable: ${meta.error}`, charged: false });
-      const header = req.headers['x-payment'] || req.headers['payment-signature'];
-      if (!header) return challenge(res, b.tier);
       let payload; try { payload = JSON.parse(Buffer.from(String(header), 'base64url').toString('utf8')); } catch { payload = null; }
       if (!payload || typeof payload !== 'object') return send(res, 400, { error: 'invalid payment header', charged: false });
       const version = Number(payload.x402Version) === 2 ? 2 : 1;

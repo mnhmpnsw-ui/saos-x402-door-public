@@ -122,14 +122,21 @@ function v2Challenge(tierId) {
   return {
     x402Version: 2,
     accepts: [{ scheme: 'exact', network: 'eip155:8453', asset: USDC_BASE, amount: String(Math.round(t.usd * 1e6)), payTo: PAY_TO, maxTimeoutSeconds: 120, extra: { name: 'USD Coin', version: '2' } }],
+    // audit fix 2026-12-01: canonical v2 field name is `resource` (transports-v2/http.md);
+    // resourceInfo kept as an alias for any consumer that read the old shape.
+    resource: { url: RESOURCE, description: 'STEEM/Hive on-chain account audit — paid per call, delivered in-band', mimeType: 'application/json' },
     resourceInfo: { url: RESOURCE, description: 'STEEM/Hive on-chain account audit — paid per call, delivered in-band', mimeType: 'application/json' },
   };
+}
+function v2Requirements(tierId) {
+  const t = TIERS.find(x => x.id === tierId);
+  return { scheme: 'exact', network: 'eip155:8453', asset: USDC_BASE, amount: String(Math.round(t.usd * 1e6)), payTo: PAY_TO, maxTimeoutSeconds: 120, extra: { name: 'USD Coin', version: '2' } };
 }
 const json = (res, code, obj, headers = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(obj, null, 1)); };
 const challenge = (res, tierId, code = 402) => {
   const r0 = requirementsFor(tierId); const v2 = v2Challenge(tierId);
   v2.extensions = { bazaar: bazaarExtension(tierId) };
-  json(res, code, { x402Version: 2, error: 'payment_required', accepts: v2.accepts, resourceInfo: v2.resourceInfo, extensions: v2.extensions, x402: true, requirements: r0, tier: tierId, instructions: 'x402 exact · USDC on Base · POST {account,tier} · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url)' }, { 'X-PAYMENT-REQUIRED': b64url(r0), 'PAYMENT-REQUIRED': b64url(v2) });
+  json(res, code, { x402Version: 2, error: 'payment_required', accepts: v2.accepts, resource: v2.resource, resourceInfo: v2.resourceInfo, extensions: v2.extensions, x402: true, requirements: r0, tier: tierId, instructions: 'x402 exact · USDC on Base · POST {account,tier} · sign EIP-3009 transferWithAuthorization, retry with X-PAYMENT (base64url) or PAYMENT-SIGNATURE (v2)' }, { 'X-PAYMENT-REQUIRED': b64url(r0), 'PAYMENT-REQUIRED': b64url(v2) });
 };
 
 // resolve which chain hosts the account (STEEM first, then Hive) — honest dual-chain support
@@ -242,8 +249,13 @@ async function verifySettledTx(txid) {
   return { ok: true, tierId: tier.id, usd: tier.usd, block: rec.blockNumber };
 }
 
-async function facilitator(path, payload, requirements) {
-  return jpost(`${FACILITATOR}/${path}`, { paymentPayload: payload, paymentRequirements: requirements }, 20000);
+async function facilitator(path, payload, requirements, version = 1) {
+  // audit fix 2026-12-01: version-matched facilitator body — v2 carries top-level
+  // x402Version: 2 per specification-v2 §7; v1 keeps the legacy shape.
+  const body = version === 2
+    ? { x402Version: 2, paymentPayload: payload, paymentRequirements: requirements }
+    : { paymentPayload: payload, paymentRequirements: requirements };
+  return jpost(`${FACILITATOR}/${path}`, body, 20000);
 }
 
 const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } }); });
@@ -262,7 +274,7 @@ const handler = async (req, res) => {
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     return json(res, 200, {
       at: new Date().toISOString(), ver: 'aud-2',
-      protocol: 'x402/exact · USDC on Base · public facilitator PayAI (facilitator.payai.network)',
+      protocol: 'x402 v1+v2/exact · USDC on Base · facilitator PayAI (fallback x402.org is testnet-only for Base)',
       product: 'STEEM/Hive on-chain ACCOUNT AUDIT — deterministic, public-API data, delivered in-band after settle (dual-chain: steem + hive)',
       payTo: PAY_TO,
       asset: { network: NETWORK, symbol: 'USDC', contract: USDC_BASE, decimals: 6 },
@@ -311,7 +323,11 @@ const handler = async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/') {
     const body = (await readBody(req)) ?? {};
-    const paymentHeader = req.headers['x-payment'];
+    // audit fix 2026-12-01: accept BOTH x402 transports — v2 `payment-signature`
+    // and v1 `x-payment`. The door advertised a v2 PAYMENT-REQUIRED challenge but
+    // read only X-PAYMENT, so a spec-conformant v2 buyer could never pay.
+    const paySignature = req.headers['payment-signature'];
+    const paymentHeader = paySignature || req.headers['x-payment'];
     const tierId = TIERS.some(t => t.id === String(body.tier)) ? String(body.tier) : 'micro';
     if (!paymentHeader) return challenge(res, tierId);
     const tier = TIERS.find(t => t.id === tierId);
@@ -322,19 +338,36 @@ const handler = async (req, res) => {
     const pre = await resolveChain(account);
     if (!pre) return json(res, 400, { error: 'account-not-found', account, note: 'rejected BEFORE settlement — payer not charged (checked steem + hive)' });
 
-    const requirements = requirementsFor(tierId);
-    const payload = unb64url(paymentHeader);
-    if (!payload || typeof payload !== 'object' || payload.payload === undefined) return json(res, 400, { error: 'invalid-payment-header' });
+    // version detection: PAYMENT-SIGNATURE ⇒ v2 {resource, accepted, payload};
+    // X-PAYMENT ⇒ v1 (comma-separated multi-payment: first decodable entry wins).
+    let payload = null;
+    let version = paySignature ? 2 : 1;
+    for (const part of String(paymentHeader).split(',')) {
+      const c = part.trim();
+      if (!c) continue;
+      const parsed = unb64url(c);
+      if (parsed && typeof parsed === 'object' && parsed.payload !== undefined) {
+        if (paySignature || parsed.x402Version === 2 || (parsed.accepted && parsed.payload)) version = 2;
+        else version = 1;
+        payload = parsed;
+        break;
+      }
+    }
+    const requirements = version === 2 ? v2Requirements(tierId) : requirementsFor(tierId);
+    if (!payload) return json(res, 400, { error: 'invalid-payment-header' });
 
-    const v = await facilitator('verify', payload, requirements);
+    const v = await facilitator('verify', payload, requirements, version);
     if (v.j?.isValid !== true) return json(res, 402, { error: 'payment_invalid', reason: v.j?.invalidReason ?? v.j?.error ?? 'facilitator-rejected', via: `${FACILITATOR}/verify`, facilitatorHttp: v.http }, { 'X-PAYMENT-REQUIRED': b64url(requirements) });
-    const s = await facilitator('settle', payload, requirements);
+    const s = await facilitator('settle', payload, requirements, version);
     // x402 settle responses carry `success` + `transaction` (older servers: isValid + transactionHash)
     if (s.j?.success !== true && s.j?.isValid !== true) return json(res, 402, { error: 'settlement-failed', reason: s.j?.invalidReason ?? s.j?.error ?? 'unknown', facilitatorHttp: s.http });
 
     const txid = s.j?.transaction ?? s.j?.transactionHash ?? null;
     let audit = null, workErr = null;
     try { audit = await runAuditRetry(account, tier); } catch (e) { workErr = String(e && e.message || e).slice(0, 160); }
+    // audit fix 2026-12-01: canonical v2 `PAYMENT-RESPONSE` settlement header
+    // (base64 SettlementResponse) alongside the in-band receipt body.
+    const settlementHeader = b64url({ success: true, transaction: txid, network: s.j?.network ?? NETWORK, payer: s.j?.payer ?? null });
     return json(res, 200, {
       ok: !!audit, tier: tierId, account,
       receipt: { txid, network: s.j?.network ?? NETWORK, usd: tier.usd, payer: s.j?.payer ?? null, accountHash: sha16(account), at: new Date().toISOString() },
@@ -342,7 +375,7 @@ const handler = async (req, res) => {
         product: 'steem-hive-account-audit', status: 'redeemable', error: workErr,
         note: 'settled on-chain; aud-2 law: re-claim this exact work via POST /redeem {txid,account} — settlement is re-verified on-chain and the audit is delivered',
       },
-    });
+    }, { 'PAYMENT-RESPONSE': settlementHeader, 'X-PAYMENT-RESPONSE': settlementHeader });
   }
 
   if (req.method === 'POST' && pathname === '/redeem') {
