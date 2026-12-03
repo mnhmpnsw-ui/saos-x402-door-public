@@ -1,6 +1,8 @@
-// SAOS x402 public door · aud-2 · zero-dependency Node · zero secrets (keyless)
+// SAOS x402 public door · aud-2.2 · zero-dependency Node · zero secrets (keyless)
 // Product: STEEM/Hive-chain ACCOUNT AUDIT — deterministic, from public APIs, delivered in-band.
 // GET  /health  → liveness + spec (free)
+// GET  /status  → Sovereignty Bridge: live aggregation for the phone app (door + wallets + agent git activity + state receipts)
+// GET  /verify  → on-chain USDC-transfer proof for any settled payment (?txid=0x…)
 // GET  /        → 402 x402 challenge (probe rule: challenge precedes validation)
 // GET  /openapi.json → honest spec
 // POST /        → x402 v1 flow via https://x402.org/facilitator (verify → settle → WORK DELIVERED)
@@ -249,6 +251,116 @@ async function verifySettledTx(txid) {
   return { ok: true, tierId: tier.id, usd: tier.usd, block: rec.blockNumber };
 }
 
+// ---- Sovereignty Bridge (app lane) ------------------------------------------------------
+// GET /status → keyless aggregation for the phone app (index.html "גשר הריבונות"):
+//   door health, buyer+ANCHOR wallet state on Base (public RPC), the agents' latest git
+//   activity (public GitHub API, best-effort), and the latest ops/state receipts
+//   (raw.githubusercontent.com — not rate-limited, always fresh). 90s server cache; every
+//   source degrades gracefully to null + an entry in `errors`. The app polls this to be
+//   AWARE of what the agents are doing on git without any GitHub Actions dependency.
+// GET /verify?txid=0x… → on-chain USDC-transfer proof for any settled payment: the app
+//   verifies its own receipts from the phone — the on-chain check CI used to own.
+const BRIDGE = {
+  repos: ['mnhmpnsw-ui/x402-services', 'mnhmpnsw-ui/saos-x402-door-public'],
+  buyer: '0x7f9b71Aad68992E0b292908629567fC6b201210E',
+  stateFiles: {
+    'e2e-pay': 'ops/state/e2e-pay.json',
+    'demand-autopilot': 'ops/state/demand-autopilot.json',
+    'mainnet-preflight': 'ops/state/mainnet-preflight.json',
+  },
+};
+const statusCache = { at: 0, data: null };
+
+async function walletOnBase(address) {
+  const out = { address, usdc: null, ethWei: null, nonce: null };
+  const data = '0x70a08231' + address.toLowerCase().replace(/^0x/, '').padStart(64, '0');
+  const [b, e, n] = await Promise.all([
+    jpost(BASE_RPC, { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: USDC_BASE, data }, 'latest'] }, 12000),
+    jpost(BASE_RPC, { jsonrpc: '2.0', id: 2, method: 'eth_getBalance', params: [address, 'latest'] }, 12000),
+    jpost(BASE_RPC, { jsonrpc: '2.0', id: 3, method: 'eth_getTransactionCount', params: [address, 'latest'] }, 12000),
+  ]);
+  try { if (b.j?.result && /^0x[0-9a-f]+$/i.test(String(b.j.result))) out.usdc = Number(BigInt(b.j.result)) / 1e6; } catch {}
+  try { if (e.j?.result) out.ethWei = String(e.j.result); } catch {}
+  try { if (n.j?.result) out.nonce = Number(BigInt(n.j.result)); } catch {}
+  return out;
+}
+
+async function bridgeCommits() {
+  const all = [];
+  for (const repo of BRIDGE.repos) {
+    const r = await jget(`https://api.github.com/repos/${repo}/commits?per_page=4`, 10000);
+    if (Array.isArray(r.j)) {
+      for (const c of r.j) all.push({
+        repo: repo.split('/')[1], sha: String(c.sha || '').slice(0, 7),
+        message: String(c.commit?.message || '').split('\n')[0].slice(0, 110),
+        author: c.commit?.author?.name || c.author?.login || '?',
+        at: c.commit?.author?.date || null, url: c.html_url || null,
+      });
+    } else {
+      all.push({ repo: repo.split('/')[1], error: `github api http ${r.http}${r.j?.message ? ' — ' + String(r.j.message).slice(0, 60) : ''}` });
+    }
+  }
+  all.sort((x, y) => String(y.at || '').localeCompare(String(x.at || '')));
+  return all.slice(0, 8);
+}
+
+async function bridgeState() {
+  const out = {};
+  for (const [k, path] of Object.entries(BRIDGE.stateFiles)) {
+    const r = await jget(`https://raw.githubusercontent.com/${BRIDGE.repos[0]}/main/${path}`, 8000);
+    if (r.j && typeof r.j === 'object') {
+      out[k] = {
+        verdict: r.j.verdict ?? null, at: r.j.at ?? null,
+        buyer: r.j.buyer ?? r.j.payer ?? null,
+        income24hUsd: r.j.income?.in24h?.usd ?? null,
+        anchorUsdc: r.j.income?.anchorUsdc ?? null,
+      };
+    } else out[k] = { error: `raw http ${r.http}` };
+  }
+  return out;
+}
+
+async function buildStatus() {
+  if (statusCache.data && Date.now() - statusCache.at < 90e3) return statusCache.data;
+  const errors = [];
+  const [buyer, anchor, commits, state] = await Promise.all([
+    walletOnBase(BRIDGE.buyer).catch((e) => ({ address: BRIDGE.buyer, usdc: null, error: String(e && e.message || e).slice(0, 80) })),
+    walletOnBase(PAY_TO).catch((e) => ({ address: PAY_TO, usdc: null, error: String(e && e.message || e).slice(0, 80) })),
+    bridgeCommits().catch((e) => { errors.push('commits: ' + String(e && e.message || e).slice(0, 80)); return []; }),
+    bridgeState().catch((e) => { errors.push('state: ' + String(e && e.message || e).slice(0, 80)); return {}; }),
+  ]);
+  if (buyer.usdc == null) errors.push('buyer-usdc: eth_call failed — nonce/eth still reported');
+  if (anchor.usdc == null) errors.push('anchor-usdc: eth_call failed');
+  const data = {
+    at: new Date().toISOString(), bridge: 'sb-1',
+    door: { host: HOST, ver: 'aud-2.2', products: ['/', '/scan'], facilitator: FACILITATOR, payTo: PAY_TO, network: 'base' },
+    buyer: { ...buyer, fundingGapUsdc: buyer.usdc != null ? Math.max(0, 0.02 - buyer.usdc) : null, readyToPay: (buyer.usdc ?? 0) >= 0.02 },
+    anchor: { ...anchor, role: 'income / payTo' },
+    git: { repos: BRIDGE.repos, commits },
+    state,
+    errors,
+  };
+  statusCache.at = Date.now(); statusCache.data = data;
+  return data;
+}
+
+// on-chain proof for any settled USDC payment (generic amount/payTo — the app renders
+// from/to/value; product-tier matching stays in /redeem and /scan/redeem)
+async function parseUsdcTransfers(txid) {
+  const r = await jpost(BASE_RPC, { jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [txid] }, 15000);
+  const rec = r.j?.result;
+  if (r.http === 0) return { error: 'rpc-unavailable', detail: r.error || 'no response' };
+  if (!rec) return { error: 'tx-unknown' };
+  const transfers = [];
+  for (const l of rec.logs || []) {
+    if (String(l.address).toLowerCase() !== USDC_BASE.toLowerCase()) continue;
+    if (!Array.isArray(l.topics) || l.topics[0] !== TRANSFER_TOPIC || l.topics.length < 3) continue;
+    let amountRaw = null; try { amountRaw = Number(BigInt(l.data)); } catch {}
+    transfers.push({ from: '0x' + String(l.topics[1]).slice(-40), to: '0x' + String(l.topics[2]).slice(-40), amountRaw, usd: amountRaw != null ? amountRaw / 1e6 : null });
+  }
+  return { ok: String(rec.status).toLowerCase() === '0x1', block: rec.blockNumber, transfers };
+}
+
 async function facilitator(path, payload, requirements, version = 1) {
   // audit fix 2026-12-01: version-matched facilitator body — v2 carries top-level
   // x402Version: 2 per specification-v2 §7; v1 keeps the legacy shape.
@@ -311,7 +423,8 @@ const handler = async (req, res) => {
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     return json(res, 200, {
-      at: new Date().toISOString(), ver: 'aud-2',
+      at: new Date().toISOString(), ver: 'aud-2.2',
+      bridge: { status: '/status (agent/git awareness for the phone app)', verify: '/verify?txid=0x… (on-chain receipt proof, keyless)' },
       protocol: 'x402 v1+v2/exact · USDC on Base · facilitator PayAI (fallback x402.org is testnet-only for Base)',
       product: 'STEEM/Hive on-chain ACCOUNT AUDIT — deterministic, public-API data, delivered in-band after settle (dual-chain: steem + hive)',
       payTo: PAY_TO,
@@ -326,6 +439,19 @@ const handler = async (req, res) => {
       law: 'fail-closed · invalid account rejected BEFORE settle (no charge) · no work without verified payment · settled payments redeemable via /redeem',
       health: 'ok',
     });
+  }
+
+  // Sovereignty Bridge (app lane): live awareness aggregation + on-chain verify — both keyless
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/status') {
+    return json(res, 200, await buildStatus());
+  }
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/verify') {
+    const txid = String(url.searchParams.get('txid') || '').trim();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txid)) return json(res, 400, { error: 'invalid-txid', hint: '?txid=0x… (32-byte Base tx hash)' });
+    const proof = await parseUsdcTransfers(txid);
+    if (proof.error === 'tx-unknown') return json(res, 404, { txid, ...proof });
+    if (proof.error) return json(res, 502, { txid, ...proof });
+    return json(res, 200, { txid, ...proof, network: 'base', usdc: USDC_BASE, at: new Date().toISOString() });
   }
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/') return challenge(res, 'micro');
