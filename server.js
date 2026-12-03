@@ -260,6 +260,44 @@ async function facilitator(path, payload, requirements, version = 1) {
 
 const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve(null); } }); });
 
+// ---- CORS (aud-2.1) ------------------------------------------------------------------
+// Browser buyers: the GitHub Pages payer page (pay.html) pays from the visitor's own wallet
+// via EIP-3009 — the wallet signs, the facilitator submits and pays gas. Allowlisted origins
+// only; every other origin gets zero CORS headers. Override with CORS_ALLOW=a,b (comma list).
+const CORS_ALLOW = (process.env.CORS_ALLOW || 'https://mnhmpnsw-ui.github.io,https://roshpinacare-sys.github.io,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8123').split(',').map((s) => s.trim()).filter(Boolean);
+const corsHeaders = (origin) => {
+  const o = String(origin || '');
+  if (!CORS_ALLOW.includes(o)) return {};
+  return {
+    'Access-Control-Allow-Origin': o,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-PAYMENT, PAYMENT-SIGNATURE',
+    'Access-Control-Expose-Headers': 'X-PAYMENT-REQUIRED, PAYMENT-REQUIRED, X-PAYMENT-RESPONSE, PAYMENT-RESPONSE',
+    'Access-Control-Max-Age': '86400',
+  };
+};
+// wrap the handler: OPTIONS preflights are answered before any route; allowed origins get
+// CORS headers merged into every response this server writes (both json() and scan's send()).
+const withCors = (handlerFn) => (req, res) => {
+  if (req.method === 'OPTIONS') {
+    const h = corsHeaders(req.headers.origin);
+    res.writeHead(h['Access-Control-Allow-Origin'] ? 204 : 404, h);
+    res.end();
+    return;
+  }
+  const h = corsHeaders(req.headers.origin);
+  if (h['Access-Control-Allow-Origin']) {
+    const orig = res.writeHead.bind(res);
+    res.writeHead = (a, b, c) => {
+      if (typeof a === 'number' && b && typeof b === 'object' && !Array.isArray(b) && !c) return orig(a, { ...h, ...b });
+      if (typeof a === 'number' && b && typeof b === 'string' && c && typeof c === 'object') return orig(a, b, { ...h, ...c });
+      if (typeof a === 'number' && !b) return orig(a, h);
+      return orig(a, b, c);
+    };
+  }
+  return handlerFn(req, res);
+};
+
 let scanRoute = null; // package-safety product (scan/route.mjs), loaded on first use
 const handler = async (req, res) => {
   const url = new URL(req.url, RESOURCE);
@@ -501,11 +539,11 @@ const handler = async (req, res) => {
   return json(res, 404, { error: 'not-found', door: RESOURCE });
 };
 
-const server = http.createServer(handler);
+const server = http.createServer(withCors(handler));
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`saos-x402-door aud-2 live on ${PORT}`));
+server.listen(PORT, () => console.log(`saos-x402-door aud-2.1 live on ${PORT} (CORS: ${CORS_ALLOW.join(', ')})`));
 if (String(PORT) !== '3000') {
-  const s2 = http.createServer(handler);
+  const s2 = http.createServer(withCors(handler));
   s2.on('error', () => console.log('port 3000 busy — primary port remains', PORT));
   s2.listen(3000, () => console.log('saos-x402-door aud-2 also live on 3000'));
 }
